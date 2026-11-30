@@ -1,393 +1,201 @@
-#!/bin/sh
-# 智能 5G/4G 静默切换守护（按数据卡操作）
-# 配置：/data/adb/smart5g.conf   日志：/data/adb/smart5g.log
-
+#!/system/bin/sh
 MODDIR=${0%/*}
-CONF=/data/adb/smart5g.conf
-LOG=/data/adb/smart5g.log
-COOL=/data/adb/.smart5g_last
-REASON=/data/adb/.smart5g_reason
-STUCK=/data/adb/.smart5g_4g_since
-BACKOFF=/data/adb/.smart5g_backoff
-COVERLOG=/data/adb/.smart5g_cover_log
-INCALL=/data/adb/.smart5g_incall
-ALLOWED_AT=/data/adb/.smart5g_allowed_at
+. "$MODDIR/bin/common.sh"
+. "$MODDIR/bin/radio.sh"
 
-log() { echo "[$(date '+%m-%d %H:%M:%S')] $1" >> "$LOG"; }
+exec 8>"$RUN/service.lock" || exit 1
+flock -n 8 || exit 0
 
-rotate() {
-    [ -f "$1" ] || return 0
-    local s; s=$(stat -c %s "$1" 2>/dev/null || echo 0)
-    if [ "$s" -gt 65536 ]; then tail -n 40 "$1" > "$1.t" && mv -f "$1.t" "$1"; fi
+sleep_pid=
+holding_radio=0
+stop_service() {
+    trap '' INT TERM HUP
+    if [ -n "$sleep_pid" ]; then kill "$sleep_pid" 2>/dev/null; wait "$sleep_pid" 2>/dev/null; fi
+    if [ "$holding_radio" = 1 ]; then cleanup_radio; fi
+    exit 0
+}
+trap stop_service INT TERM HUP
+
+pause() {
+    sleep "$1" 8>&- &
+    sleep_pid=$!
+    wait "$sleep_pid"
+    sleep_pid=
 }
 
-is_charging() {
-    case "$(cat /sys/class/power_supply/battery/status 2>/dev/null)" in
-        *Charging*|*Full*) return 0 ;;
-    esac
-    local c
-    c=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)
-    [ -n "$c" ] && [ "$c" -gt 0 ] && return 0
+attempt=0
+while [ "$(getprop sys.boot_completed)" != 1 ]; do
+    [ "$attempt" -lt 120 ] || exit 1
+    pause 1
+    attempt=$((attempt + 1))
+done
+
+boot_id=$(cat /proc/sys/kernel/random/boot_id) || exit 1
+log 'Smart5G 守护已启动'
+
+update_mask() {
+    local wanted="$1" why="$2" next_phase="$3" next_time="$4" next_backoff="$5"
+    save_state "$sub" "$original" "$wanted" "$why" "$next_phase" "$next_time" "$next_backoff" "$boot_id" || return 1
+    local result=0
+    write_mask "$sub" "$slot" "$mask" "$wanted" 1 || result=$?
+    if [ "$result" = 0 ]; then
+        printf '%s\n' "$now" > "$RUN/last.$sub"
+        log "订阅 $sub / slot $slot 更新 NR 许可 ($why/$next_phase)"
+        return 0
+    fi
+    if [ "$(read_mask "$slot")" = "$mask" ]; then
+        if [ "$owned" = 1 ]; then
+            save_state "$sub" "$original" "$applied" "$reason" "$phase" "$deadline" "$backoff" "$boot_id"
+        else
+            rm -f "$STATE/$sub"
+        fi
+    fi
+    [ "$result" = 2 ] || log "订阅 $sub / slot $slot 更新 NR 许可失败或已延后"
     return 1
 }
 
-# 是否在通话中。两路都查：
-#   mCallState 覆盖普通电话（每卡一个，0=空闲 1=来电 2=通话中）
-#   audio mode 覆盖 VoIP（微信/QQ 通话时是 MODE_IN_COMMUNICATION）
-# 通话中绝不能切换网络，更不能飞行模式——会直接断话。
-in_call() {
-    case "$(timeout 3 dumpsys telephony.registry 2>/dev/null | grep -oE 'mCallState=[0-9]+' | grep -v 'mCallState=0' | head -1)" in
-        '') ;;
-        *) return 0 ;;
-    esac
-    case "$(timeout 3 dumpsys audio 2>/dev/null | grep -m1 'Actual mode')" in
-        *MODE_IN_CALL*|*MODE_IN_COMMUNICATION*) return 0 ;;
-    esac
-    return 1
-}
-
-# ---------- 数据卡相关 ----------
-data_slot() {
-    local sub slot
-    sub=$(settings get global multi_sim_data_call 2>/dev/null)
-    case "$sub" in ''|-1|*[!0-9]*) echo 0; return ;; esac
-    slot=$(dumpsys isub 2>/dev/null | awk -v want="$sub" '
-        /SubscriptionInfoInternal/ {
-            id=""; sl="";
-            if (match($0, /id=[0-9]+/)) { t=substr($0, RSTART, RLENGTH); sub(/id=/, "", t); id=t }
-            if (match($0, /simSlotIndex=[0-9]+/)) { t=substr($0, RSTART, RLENGTH); sub(/.*=/, "", t); sl=t }
-            if (id == want && sl != "") { print sl; exit }
-        }')
-    echo "${slot:-0}"
-}
-
-slot_type() {
-    local v
-    v=$(getprop gsm.network.type 2>/dev/null)
-    [ -z "$v" ] && { echo ""; return; }
-    echo "$v" | cut -d, -f$(($1 + 1))
-}
-
-slot_nr_allowed() {
-    cmd phone get-allowed-network-types-for-users -s "$1" 2>/dev/null \
-        | tr '|' '\n' | grep -qx "NR"
-}
-
-# 按卡读取 NR 的 ssRsrp。dumpsys 里每个 phone 一个 mServiceState 块，
-# 块内的 mSignalStrength 行才带本卡的 ssRsrp；不能全局取最小值，否则两卡混算。
-read_rsrp_slot() {
-    local want=$(($1 + 1)) v
-    v=$(timeout 3 dumpsys telephony.registry 2>/dev/null | awk -v want="$want" '
-        /mServiceState=\{/ { phone++ }
-        /mSignalStrength=/ && /CellSignalStrengthNr/ && phone == want {
-            if (match($0, /ssRsrp = -?[0-9]+/)) {
-                v = substr($0, RSTART + 9, RLENGTH - 9)
-                if (v != "2147483647") print v
-            }
-        }' | head -1)
-    echo "${v:-0}"
-}
-
-# 默认配置。全新安装时 /data/adb/smart5g.conf 不存在，必须自动生成；
-# 老版本升级时也用它补齐新增的键，避免缺键导致判定走空值。
-DEFAULTS="netmode=auto interval=120 temp_high=40 temp_low=36 temp_critical=45 \
- temp_low_chg=42 sig_thres=-100 sig_good=-88 lowbat=20 lowbat_enable=1 \
- n78_aggr=1 skip_charging=0 cooldown=300 probe_interval=300 probe_window=20 \
- refresh_airplane=1"
-
-ensure_conf() {
-    [ -f "$CONF" ] || : > "$CONF" 2>/dev/null
-    local kv k
-    for kv in $DEFAULTS; do
-        k=${kv%%=*}
-        grep -q "^$k=" "$CONF" 2>/dev/null || echo "$kv" >> "$CONF"
+restore_other_subs() {
+    local path old_sub old_slot
+    for path in "$STATE"/*; do
+        [ -f "$path" ] || continue
+        old_sub=${path##*/}
+        uint "$old_sub" && [ "$old_sub" != "$sub" ] || continue
+        old_slot=$(sub_slot "$map" "$old_sub") || continue
+        restore_state "$old_sub" "$old_slot"
     done
-    chmod 644 "$CONF" 2>/dev/null
 }
 
-# 判断数据卡当前是否在 n78 上。必须按卡解析：
-# 全局 grep 会把另一张卡的 n78 也算进来，导致误加严。
-slot_has_n78() {
-    local want=$(($1 + 1))
-    timeout 3 dumpsys telephony.registry 2>/dev/null | awk -v want="$want" '
-        /mServiceState=\{/ { phone++ }
-        phone == want && /mBands = \[[0-9, ]*78[,0-9 ]*\]/ { found=1 }
-        END { exit(found ? 0 : 1) }'
-}
-
-load_conf() {
-    CONF_netmode=""; CONF_temp_high=""; CONF_temp_low=""; CONF_sig_thres=""
-    CONF_sig_good=""; CONF_n78_aggr=""; CONF_skip_charging=""; CONF_cooldown=""
-    CONF_lowbat=""; CONF_lowbat_enable=""; CONF_interval=""
-    CONF_temp_critical=""; CONF_probe_interval=""; CONF_probe_window=""
-    CONF_temp_low_chg=""
-    [ -f "$CONF" ] || return 0
-    while IFS='=' read -r k v; do
-        case "$k" in
-            netmode)         CONF_netmode="$v" ;;
-            temp_high)       CONF_temp_high="$v" ;;
-            temp_low)        CONF_temp_low="$v" ;;
-            sig_thres)       CONF_sig_thres="$v" ;;
-            sig_good)        CONF_sig_good="$v" ;;
-            n78_aggr)        CONF_n78_aggr="$v" ;;
-            skip_charging)   CONF_skip_charging="$v" ;;
-            cooldown)        CONF_cooldown="$v" ;;
-            lowbat)          CONF_lowbat="$v" ;;
-            lowbat_enable)   CONF_lowbat_enable="$v" ;;
-            interval)        CONF_interval="$v" ;;
-            temp_critical)   CONF_temp_critical="$v" ;;
-            temp_low_chg)    CONF_temp_low_chg="$v" ;;
-            probe_interval)  CONF_probe_interval="$v" ;;
-            probe_window)    CONF_probe_window="$v" ;;
-        esac
-    done < "$CONF"
-}
-
-i=0
-while [ "$(getprop sys.boot_completed)" != "1" ] && [ $i -lt 120 ]; do sleep 1; i=$((i+1)); done
-sleep 3
-ensure_conf
-[ -f "$CONF" ] || { log "无法创建配置 $CONF"; exit 1; }
-[ -s "$CONF" ] || { log "配置为空，已写入默认值"; }
-rotate "$LOG"
-
-loop() {
-  local rsrp t cap chg hi lo sth sgood aggr skipchg cd now last
-  local need can th interval lbth lben why reason temp_ok bat_ok
-  local first=1 failcnt=0 forced_tick=0 n
-  local tcrit pint pwin bko nb since
-  local DS dtype allowed on_nr band
-
-  load_conf
-  interval=${CONF_interval:-120}
-  DS=$(data_slot)
-  log "smart5g started, interval=${interval}s, 数据卡=slot${DS}"
-
-  while true; do
-    # 每轮重读间隔，避免改了配置要重启守护才生效
-    interval=$(sed -n 's/^interval=//p' "$CONF" 2>/dev/null | head -1)
-    [ -n "$interval" ] || interval=120
-    [ "$first" = "1" ] && first=0 || sleep "$interval"
-    n=$(( ${n:-0} + 1 ))
-    [ $((n % 10)) -eq 0 ] && { load_conf; DS=$(data_slot); }
-
-    if [ "${CONF_netmode:-auto}" != "auto" ]; then
-      forced_tick=$((forced_tick+1))
-      [ $((forced_tick % 10)) -eq 1 ] && log "强制模式 ${CONF_netmode}，守护跳过判定（心跳）"
-      continue
+decide() {
+    cleanup_radio || return
+    if [ -e "$MODDIR/disable" ] || [ -e "$MODDIR/remove" ]; then
+        restore_all
+        return
     fi
-    forced_tick=0
-
-    bvals=$(awk '{print $1}' \
-        /sys/class/power_supply/battery/temp \
-        /sys/class/power_supply/battery/capacity \
-        /sys/class/power_supply/battery/current_now 2>/dev/null | tr '\n' ' ')
-    set -- $bvals
-    t=${1:-0}; cap=${2:-0}
-    [ "$t" = "0" ] && continue
-    t=$((t/10))
-
-    hi=${CONF_temp_high:-40}
-    lo=${CONF_temp_low:-36}
-    sth=${CONF_sig_thres:--100}
-    sgood=${CONF_sig_good:--90}
-    aggr=${CONF_n78_aggr:-1}
-    skipchg=${CONF_skip_charging:-0}
-    cd=${CONF_cooldown:-300}
-    lbth=${CONF_lowbat:-20}
-    lben=${CONF_lowbat_enable:-1}
-    tcrit=${CONF_temp_critical:-45}
-    tlowchg=${CONF_temp_low_chg:-42}
-    pint=${CONF_probe_interval:-300}
-    pwin=${CONF_probe_window:-20}
-
-    dtype=$(slot_type "$DS")
-    if slot_nr_allowed "$DS"; then allowed=1; else allowed=0; fi
-    case "$dtype" in *NR*) on_nr=1 ;; *) on_nr=0 ;; esac
-
-    # 通话中一律不切：切 NR 可能掉 VoLTE，飞行模式更是直接断话
-    if in_call; then
-      if [ ! -f "$INCALL" ]; then
-        echo "$(date +%s)" > "$INCALL"
-        log "检测到通话中，暂停自动切换（避免打断通话）"
-      fi
-      continue
-    fi
-    if [ -f "$INCALL" ]; then
-      rm -f "$INCALL"
-      log "通话结束，恢复自动切换"
-    fi
-    
-    chg=0; is_charging && chg=1
-
-    hot=0
-    if [ "$t" -ge "$hi" ]; then
-      if [ "$chg" = "1" ] && [ "$t" -lt "$tcrit" ]; then hot=0; else hot=1; fi
-    fi
-
-    lowbat=0
-    if [ "$lben" = "1" ] && [ -n "$cap" ] && [ "$cap" -le "$lbth" ]; then
-      [ "$chg" = "1" ] || lowbat=1
-    fi
-
-    need=0; can=0; rsrp=0
-    now=$(date +%s)
-    reason=$(cat "$REASON" 2>/dev/null || echo "")
-
-    if [ "$on_nr" = "1" ]; then
-      # 数据卡确实注册在 5G 上，才按阈值判断要不要回落
-      if [ "$hot" = "1" ]; then
-        need=1; why="hot"
-      elif [ "$lowbat" = "1" ]; then
-        need=1; why="lowbat"
-      elif [ "$sth" != "0" ]; then
-        rsrp=$(read_rsrp_slot "$DS")
-        th=$sth
-        if [ "$aggr" = "1" ] && slot_has_n78 "$DS"; then
-          # 加严幅度必须小于回差（sgood - sth），否则会自相矛盾地制造抖动。
-          # 默认 sth=-100、sgood=-88 → 回差 12；n78 下 +3 后仍有 9 dB。
-          th=$((sth + 3))
+    local sub slot map mask now owned original applied reason phase deadline backoff state_boot extra
+    local temp cap charging hot_at cool_at hot=0 low=0 sample call_state nr rsrp band weak=0 threshold target last=0 reason_to_apply
+    sub=$(data_sub) && map=$(subscriptions) && slot=$(sub_slot "$map" "$sub") || return
+    [ "$(slot_sub "$map" "$slot")" = "$sub" ] || return
+    restore_other_subs
+    mask=$(read_mask "$slot") && now=$(uptime_seconds) || return
+    owned=0
+    if [ -f "$STATE/$sub" ]; then
+        if read_state "$sub" && [ "$mask" = "$applied" ]; then
+            owned=1
+        else
+            rm -f "$STATE/$sub"
         fi
-        if [ "$rsrp" -ne 0 ] && [ "$rsrp" -lt "$th" ]; then
-          need=1; why="weak"
-        fi
-      fi
-    else
-      # 充电时电池温度天然偏高，用独立的降温阈值，否则高温回落后永远回不到 5G。
-      lo_eff=$lo
-      [ "$chg" = "1" ] && lo_eff=$tlowchg
-      temp_ok=0
-      case "$reason" in
-        hot) [ "$t" -le "$lo_eff" ] && temp_ok=1 ;;
-        *)   [ "$t" -lt "$hi" ] && temp_ok=1 ;;
-      esac
-      bat_ok=0
-      if [ -z "$cap" ]; then bat_ok=1
-      elif [ "$lben" != "1" ]; then bat_ok=1
-      elif [ "$cap" -gt "$((lbth + 3))" ]; then bat_ok=1
-      fi
+    fi
 
-      if [ "$allowed" = "1" ]; then
-        # NR 已允许但数据卡没注册上。先给 modem 时间，别急着折腾：
-        # 实测放开 NR 后重新扫 NR 要几十秒；以前等 18 秒就判失败并回关，
-        # 等于自己把重注册打断，于是永远回不到 5G。
-        if [ "$temp_ok" = "1" ] && [ "$bat_ok" = "1" ]; then
-          [ -n "$reason" ] && { rm -f "$REASON"; reason=""; }
-          since_allowed=$(cat "$ALLOWED_AT" 2>/dev/null || echo 0)
-          if [ "$since_allowed" = "0" ] || [ -z "$since_allowed" ]; then
-            echo "$now" > "$ALLOWED_AT"
-            log "5G 已允许，等待 modem 重新注册（观察 90 秒）"
-          elif [ $((now - since_allowed)) -ge 90 ]; then
-            bko=$(cat "$BACKOFF" 2>/dev/null || echo "$pint")
-            [ -n "$bko" ] || bko="$pint"
-            since=$(cat "$STUCK" 2>/dev/null || echo 0)
-            if [ "$since" = "0" ] || [ -z "$since" ] || [ $((now - since)) -ge "$bko" ]; then
-              echo "$now" > "$STUCK"
-              log "观察期结束仍未注册 5G，尝试重新注册（间隔${bko}s）"
-              res=$(sh "$MODDIR/bin/netmode.sh" refresh 2>&1 | tail -1)
-              dtype=$(slot_type "$DS")
-              case "$dtype" in *NR*) on_nr=1 ;; *) on_nr=0 ;; esac
-              if [ "$on_nr" = "1" ]; then
-                can=1; rm -f "$BACKOFF" "$STUCK" "$ALLOWED_AT"
-                log "重新注册成功（${res}），已回到 5G"
-              else
-                nb=$((bko * 2)); [ "$nb" -gt 3600 ] && nb=3600
-                echo "$nb" > "$BACKOFF"
-                echo "$now" > "$ALLOWED_AT"
-                log "重新注册未成功（${res}），${nb} 秒后再试（期间保持允许 5G，不再回关）"
-              fi
+    if [ "$cfg_netmode" != auto ]; then
+        target=$((mask & ~NR_BIT))
+        if [ "$cfg_netmode" = 5g ]; then target=$((mask | NR_BIT)); fi
+        [ "$target" -ne "$mask" ] && [ "$target" -ne 0 ] || return
+        [ "$owned" = 1 ] || original=$mask
+        update_mask "$target" "force$cfg_netmode" blocked 0 0
+        return
+    fi
+
+    if [ "$owned" = 1 ]; then
+        case "$reason" in force*) restore_state "$sub" "$slot"; return ;; esac
+    elif [ "$((mask & NR_BIT))" -eq 0 ]; then
+        return
+    fi
+    if [ -f "$RUN/last.$sub" ]; then
+        read -r last < "$RUN/last.$sub" && uint "$last" || last=0
+        if [ "$((now - last))" -lt "$cfg_cooldown" ] && [ "$phase" != observe ]; then return; fi
+    fi
+
+    read_battery
+    [ -n "$temp" ] && [ "$charging" != unknown ] || return
+    if [ "$cfg_lowbat_enable" = 1 ] && [ "$charging" = 0 ] && [ -z "$cap" ]; then return; fi
+    hot_at=$cfg_temp_high cool_at=$cfg_temp_low
+    if [ "$charging" = 1 ]; then hot_at=$cfg_temp_critical cool_at=$cfg_temp_low_chg; fi
+    [ "$temp" -lt "$hot_at" ] || hot=1
+    if [ "$cfg_lowbat_enable" = 1 ] && [ "$charging" = 0 ] && [ "$cap" -le "$cfg_lowbat" ]; then low=1; fi
+
+    if [ "$owned" = 1 ] && [ "$phase" = blocked ]; then
+        if [ "$reason" = hot ] && [ "$temp" -gt "$cool_at" ]; then return; fi
+        if [ "$reason" = lowbat ] && [ "$cfg_lowbat_enable" = 1 ] && [ "$charging" = 0 ] &&
+            [ "$cap" -le "$((cfg_lowbat + 3))" ]; then return; fi
+        [ "$hot$low" = 00 ] || return
+        if [ "$reason" = weak ] && { [ "$cfg_sig_thres" = 0 ] || { [ "$charging" = 1 ] && [ "$cfg_skip_charging" = 1 ]; }; }; then
+            restore_state "$sub" "$slot"
+        elif [ "$now" -ge "$deadline" ]; then
+            if [ "$reason" = weak ]; then
+                update_mask "$original" weak probe "$((now + 90 + cfg_probe_window))" "$backoff"
+            else
+                update_mask "$original" "$reason" observe "$((now + 90))" 0
             fi
-          fi
         fi
-      else
-        # NR 是我们自己关掉的：条件恢复就放开，放开后交给上面的观察期，不再立刻回关
-        if [ "$temp_ok" = "1" ] && [ "$bat_ok" = "1" ]; then
-          if [ "$reason" = "weak" ]; then
-            since=$(cat "$STUCK" 2>/dev/null || echo 0)
-            bko=$(cat "$BACKOFF" 2>/dev/null || echo "$pint")
-            [ -n "$bko" ] || bko="$pint"
-            if [ "$since" = "0" ] || [ -z "$since" ]; then
-              echo "$now" > "$STUCK"
-              log "因弱信号回落，${bko} 秒后放开 5G 观察"
-            elif [ $((now - since)) -ge "$bko" ]; then
-              rm -f "$STUCK"
-              can=1
-              echo "$now" > "$ALLOWED_AT"
-              log "放开 5G，进入观察期（不再直接回关）"
+        return
+    fi
+
+    if [ "$hot" = 1 ] || [ "$low" = 1 ]; then
+        nr_registered "$slot" || return
+        [ "$owned" = 1 ] || original=$mask
+        reason_to_apply=lowbat
+        [ "$hot" = 0 ] || reason_to_apply=hot
+        target=$((mask & ~NR_BIT))
+        [ "$target" -ne 0 ] || return
+        update_mask "$target" "$reason_to_apply" blocked "$((now + cfg_cooldown))" 0
+        return
+    fi
+
+    if [ "$owned" = 1 ] && [ "$phase" = observe ]; then
+        [ "$now" -ge "$deadline" ] || return
+        if ! nr_registered "$slot"; then
+            calls_idle && airplane_off || return
+            rm -f "$STATE/$sub" || return
+            if refresh_mask "$sub" "$slot" "$mask" 1; then
+                log "订阅 $sub 放开 NR 后未注册，已尝试一次掩码刷新"
             fi
-          else
-            can=1
-            rm -f "$STUCK" "$BACKOFF"
-            echo "$now" > "$ALLOWED_AT"
-            log "温度/电量已恢复（旧原因=${reason:-无}），切回 5G"
-          fi
+        else
+            rm -f "$STATE/$sub"
         fi
-      fi
+        return
     fi
-
-    [ "$need" = "0" ] && [ "$can" = "0" ] && continue
-
-    last=$(cat "$COOL" 2>/dev/null || echo 0)
-    [ $((now - last)) -lt "$cd" ] && continue
-
-    if [ "$need" = "1" ]; then
-      if [ "$skipchg" = "1" ] && [ "$chg" = "1" ] && [ "$hot" = "0" ]; then continue; fi
-      case "${why:-unknown}" in
-        lowbat) log "切4G[低电量]: cap=${cap}%(阈值${lbth}%) temp=${t}C slot${DS}" ;;
-        hot)    log "切4G[高温]: temp=${t}C(阈值${hi}) chg=${chg} slot${DS}" ;;
-        weak)   log "切4G[弱信号]: rsrp=${rsrp}dBm(阈值${th}) temp=${t}C slot${DS}" ;;
-        *)      log "切4G[未知]: temp=${t}C cap=${cap}% slot${DS}" ;;
-      esac
-      if sh "$MODDIR/bin/netmode.sh" 4g -s "$DS" >> "$LOG" 2>&1; then
-        echo "$now" > "$COOL"; echo "${why:-unknown}" > "$REASON"; failcnt=0
-        rm -f "$ALLOWED_AT"
-      else
-        log "  ↑ 切换失败，60 秒后重试"
-        echo $((now - cd + 60)) > "$COOL"
-        failcnt=$((failcnt+1))
-        [ $failcnt -ge 3 ] && log "!! 连续 ${failcnt} 次切换失败，请检查 cmd phone 可用性"
-      fi
-    else
-      log "切5G: temp=${t}C cap=${cap}% rsrp=${rsrp} slot${DS}"
-      if sh "$MODDIR/bin/netmode.sh" 5g -s "$DS" >> "$LOG" 2>&1; then
-        echo "$now" > "$COOL"; rm -f "$REASON" "$STUCK" "$BACKOFF"; failcnt=0
-      else
-        log "  ↑ 切换失败，60 秒后重试"
-        echo $((now - cd + 60)) > "$COOL"
-        failcnt=$((failcnt+1))
-        [ $failcnt -ge 3 ] && log "!! 连续 ${failcnt} 次切换失败，请检查 cmd phone 可用性"
-      fi
+    if [ "$cfg_sig_thres" = 0 ] || { [ "$charging" = 1 ] && [ "$cfg_skip_charging" = 1 ]; }; then
+        if [ "$owned" = 1 ]; then rm -f "$STATE/$sub"; fi
+        return
     fi
-  done
+    if [ "$owned" = 1 ] && [ "$now" -lt "$deadline" ]; then return; fi
+    sample=$(telephony_snapshot "$slot") || return
+    read -r call_state nr rsrp band <<EOF
+$sample
+EOF
+    [ "$call_state" = idle ] || return
+    case "$(slot_type "$slot" "$(getprop gsm.network.type)")" in NR|NR_*) nr=1 ;; esac
+    threshold=$((cfg_sig_thres + cfg_n78_aggr * band * 3))
+    if [ "$owned" = 1 ]; then
+        if [ "$nr" = 1 ] && [ "$rsrp" -ne 0 ] && [ "$rsrp" -lt "$cfg_sig_good" ]; then
+            backoff=$((backoff * 2))
+            [ "$backoff" -le 3600 ] || backoff=3600
+            weak=1
+        elif [ "$nr" = 0 ]; then
+            save_state "$sub" "$original" "$applied" weak observe "$now" "$backoff" "$boot_id"
+        else
+            rm -f "$STATE/$sub"
+        fi
+    elif [ "$nr" = 1 ] && [ "$rsrp" -ne 0 ] && [ "$rsrp" -lt "$threshold" ]; then
+        original=$mask
+        backoff=$cfg_probe_interval
+        weak=1
+    fi
+    [ "$weak" = 1 ] || return
+    target=$((mask & ~NR_BIT))
+    [ "$target" -ne 0 ] || return
+    [ "$backoff" -ge "$cfg_cooldown" ] || backoff=$cfg_cooldown
+    update_mask "$target" weak blocked "$((now + backoff))" "$backoff"
 }
 
-# 单实例保护
-# 锁必须放 tmpfs（/dev）：/data 上的锁重启不会消失，trap 只在正常退出时清理，
-# 强杀/重启后残留的旧 pid 会被 /proc/$OLD 存在性误判（pid 已被别的进程复用，
-# 实测撞上 vendor adpl 3918），导致守护连续多次开机被挡死。
-# 双保险：即便同一次开机内 pid 复用，也用 cmdline 核验身份，非本守护则抢锁。
-LOCKDIR=/dev/.smart5g.lock
-if ! mkdir "$LOCKDIR" 2>/dev/null; then
-    OLD=$(cat "$LOCKDIR/pid" 2>/dev/null)
-    if [ -n "$OLD" ] && [ -d "/proc/$OLD" ] && grep -q "smart5g/service.sh" "/proc/$OLD/cmdline" 2>/dev/null; then
-        log "已有实例在运行 (pid $OLD)，本次启动退出"
-        exit 0
+while :; do
+    if radio_lock; then
+        holding_radio=1
+        load_config
+        if [ ! -e "$CONF" ]; then write_config || log '无法初始化配置'; fi
+        decide
+        holding_radio=0
     fi
-    rm -rf "$LOCKDIR"
-    mkdir "$LOCKDIR" 2>/dev/null || exit 0
-fi
-echo $$ > "$LOCKDIR/pid"
-trap 'rm -rf "$LOCKDIR"' EXIT INT TERM
-# 清掉 v1.2 及更早遗留在 /data 的旧锁（残留会让旧版本逻辑误判）
-rm -rf /data/adb/.smart5g.lock 2>/dev/null
-
-NM=$(sed -n 's/^netmode=//p' "$CONF" 2>/dev/null | head -1)
-case "$NM" in
-  4g) sh "$MODDIR/bin/netmode.sh" 4g >> "$LOG" 2>&1 ;;
-  5g) sh "$MODDIR/bin/netmode.sh" 5g >> "$LOG" 2>&1 ;;
-esac
-
-loop &
-LOOP_PID=$!
-log "smart5g watcher started (pid $$, loop $LOOP_PID)"
-wait $LOOP_PID
+    exec 9>&-
+    pause "${cfg_interval:-120}"
+done

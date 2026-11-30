@@ -9,114 +9,109 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      code: ${{ steps.meta.outputs.code }}
     steps:
-      - name: Checkout
+      - uses: actions/checkout@v4
+      - name: Validate module metadata and tag
+        id: meta
+        run: |
+          version=$(sed -n 's/^version=//p' module/module.prop)
+          code=$(sed -n 's/^versionCode=//p' module/module.prop)
+          [[ $version =~ ^v[0-9]+(\.[0-9]+)+(-beta\.[1-9][0-9]*)?$ && $code =~ ^[1-9][0-9]*$ ]]
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match module version $version" >&2
+            exit 1
+          fi
+          printf 'version=%s\ncode=%s\n' "$version" "$code" >> "$GITHUB_OUTPUT"
+      - name: Check scripts and build module ZIP
+        run: sh build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smart5g-${{ steps.meta.outputs.version }}
+          path: smart5g-${{ steps.meta.outputs.version }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted && github.ref_name == needs.build.outputs.version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      CODE: ${{ needs.build.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: smart5g-${{ needs.build.outputs.version }}
+      - name: Extract tagged release notes
+        run: |
+          awk -v version="$VERSION" '$1 == "##" { if (found) exit; found=($2 == version); next } found { print }' CHANGELOG.md > release_notes.md
+          grep -q '[^[:space:]]' release_notes.md
+      - name: Publish release and attach ZIP
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ contains(github.ref_name, '-beta.') && format('{0} 测试版（可跳过）', github.ref_name) || github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-beta.') }}
+          make_latest: ${{ contains(github.ref_name, '-beta.') && 'false' || 'true' }}
+          files: smart5g-${{ needs.build.outputs.version }}.zip
+          fail_on_unmatched_files: true
+          body_path: release_notes.md
+      - name: Verify published release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VERSION" > release.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          version = os.environ['VERSION']
+          asset = Path(f'smart5g-{version}.zip')
+          release = json.loads(Path('release.json').read_text())
+          if release['prerelease'] != ('-beta.' in version) or release['tag_name'] != version or release['draft'] or not any(
+              item['name'] == asset.name and item['state'] == 'uploaded' and item['size'] == asset.stat().st_size
+              for item in release['assets']
+          ):
+              raise SystemExit(f'Missing published release asset: {asset}')
+          PY
+      - name: Check out current update channel
         uses: actions/checkout@v4
-
-      - name: Read module version
-        id: ver
-        run: |
-          VERSION=$(sed -n 's/^version=//p' module/module.prop | head -1)
-          VERCODE=$(sed -n 's/^versionCode=//p' module/module.prop | head -1)
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "vercode=$VERCODE" >> "$GITHUB_OUTPUT"
-          echo "模块版本: $VERSION ($VERCODE)"
-
-      - name: Normalize line endings
-        run: |
-          find module -type f \( -name '*.sh' -o -name '*.prop' -o -name '*.md' \) -exec sed -i 's/\r$//' {} +
-          chmod 755 module/service.sh module/webctl.sh module/bin/netmode.sh
-
-      - name: Syntax check
-        run: |
-          for f in module/service.sh module/webctl.sh module/bin/netmode.sh; do
-            echo "检查 $f"
-            sh -n "$f"
-          done
-
-      - name: Sync update.json
+        with:
+          ref: main
+          path: channel
+      - name: Advance update.json on main
+        working-directory: channel
         run: |
           python3 - <<'PY'
           import json, os
-          v = os.environ['V']
-          c = int(os.environ['C'])
-          repo = os.environ['GITHUB_REPOSITORY']
-          tag = 'v' + v.lstrip('v')
-          with open('update.json') as f:
-              d = json.load(f)
-          d['version'] = v
-          d['versionCode'] = c
-          d['zipUrl'] = f'https://github.com/{repo}/releases/download/{tag}/smart5g-{v}.zip'
-          with open('update.json','w') as f:
-              json.dump(d, f, indent=2, ensure_ascii=False)
-              f.write('\n')
-          print(json.dumps(d, indent=2, ensure_ascii=False))
-          PY
-        env:
-          V: ${{ steps.ver.outputs.version }}
-          C: ${{ steps.ver.outputs.vercode }}
+          from pathlib import Path
 
-      - name: Commit update.json if changed
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          if ! git diff --quiet update.json; then
+          path = Path('update.json')
+          manifest = json.loads(path.read_text(encoding='utf-8'))
+          version, code = os.environ['VERSION'], int(os.environ['CODE'])
+          if code <= manifest['versionCode']:
+              print(f"Skipping {version}: channel already at code {manifest['versionCode']}")
+          else:
+              repo = os.environ['GITHUB_REPOSITORY']
+              url = f"https://github.com/{repo}/releases/download/{version}/smart5g-{version}.zip"
+              label = f'{version}（测试版，可跳过）' if '-beta.' in version else version
+              manifest.update(version=label, versionCode=code, zipUrl=url,
+                              changelog=f'https://raw.githubusercontent.com/{repo}/{version}/CHANGELOG.md')
+              path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+          PY
+          if ! git diff --quiet -- update.json; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git add update.json
-            git commit -m 'chore: 同步 update.json 到 ${{ steps.ver.outputs.version }}'
-            git push
-          else
-            echo 'update.json 无变化'
+            git add -- update.json
+            git commit -m "chore: publish update manifest for $VERSION"
+            git push origin HEAD:refs/heads/main
           fi
-
-      - name: Extract changelog for release
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          python3 - <<'PY'
-          import re, os
-          v = os.environ['V']
-          body = ''
-          try:
-              txt = open('CHANGELOG.md', encoding='utf-8').read()
-              pat = re.compile(r'^##\s+' + re.escape(v) + r'\b.*?(?=^##\s+v|\Z)', re.S | re.M)
-              m = pat.search(txt)
-              if m:
-                  body = re.sub(r'^##\s+\S.*?\n', '', m.group(0).strip(), count=1).strip()
-          except FileNotFoundError:
-              pass
-          if not body:
-              body = f'版本 {v}'
-          body += '\n\n---\n\n**安装**：下载下方 zip，在 KernelSU 管理器中刷入，重启。旧版可在管理器内直接更新。\n'
-          open('release_notes.md','w',encoding='utf-8').write(body)
-          print(body[:600])
-          PY
-        env:
-          V: ${{ steps.ver.outputs.version }}
-
-      - name: Build module zip
-        run: |
-          cd module
-          zip -r "../smart5g-${{ steps.ver.outputs.version }}.zip" . -x '*.bak*' -x '*.git*' -x '*.zip'
-          cd ..
-          ls -lh smart5g-*.zip
-          unzip -l smart5g-*.zip
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: smart5g-${{ steps.ver.outputs.version }}
-          path: smart5g-*.zip
-          if-no-files-found: error
-
-      - name: Create Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: smart5g-*.zip
-          body_path: release_notes.md
-          generate_release_notes: false
