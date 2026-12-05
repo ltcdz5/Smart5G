@@ -5,7 +5,7 @@ read_mask() {
     names=$(timeout 4 cmd phone get-allowed-network-types-for-users -s "$1" 2>/dev/null) || return 1
     rest=$names
     while :; do
-        name=${rest%%|*}
+        name=${rest%%\|*}
         case "$name" in
             GPRS) bit=0 ;; EDGE) bit=1 ;; UMTS) bit=2 ;; CDMA) bit=3 ;;
             'CDMA - EvDo rev. 0'|EVDO_0) bit=4 ;;
@@ -19,7 +19,7 @@ read_mask() {
             *) return 1 ;;
         esac
         mask=$((mask | (1 << bit)))
-        case "$rest" in *'|'*) rest=${rest#*|} ;; *) break ;; esac
+        case "$rest" in *'|'*) rest=${rest#*\|} ;; *) break ;; esac
     done
     printf '%s\n' "$mask"
 }

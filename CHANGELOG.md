@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.4-beta.3 测试版 (2026-12-05)
+
+**测试版，可跳过。** 这是 v1.4-beta.2 的修正版，先在 KernelSU 更新清单中提供测试安装。
+
+- 修复 WebUI 显示「5G 权限未知」：Android `/system/bin/sh` 将 `read_mask` 中的 `|` 当作模式分隔符，导致 `nr_allowed` 读取为空。改用 `\|` 转义，并已在 GT5 Pro 上验证 `nr_allowed=1`。
+- 修复 `read_mask` 在 Android mksh 下的 `|` 模式解析错误。
+- 已通过 unit 36/36、sim3 29/29、regress14 8/8 和 Shell 语法检查。
+
 ## v1.4-beta.2 测试版 (2026-12-05)
 
 **测试版，可跳过。** 这是 v1.4-beta.1 的修正版，先在 KernelSU 更新清单中提供测试安装。
