@@ -1,7 +1,7 @@
 id=smart5g
 name=Smart 5G Switch
-version=v1.4-beta.1
-versionCode=15
+version=v1.4-beta.2
+versionCode=16
 author=ltcdz5
 description=按温度、电量和信号调整数据卡的 5G 许可，按订阅恢复原始网络设置；实际驻网由系统和运营商决定。
 updateJson=https://raw.githubusercontent.com/ltcdz5/Smart5G/main/update.json

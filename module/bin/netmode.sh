@@ -39,13 +39,13 @@ else
 fi
 types=$(getprop gsm.network.type)
 case "$action" in
-    get) slot_type "$slots" "$types"; exit $? ;;
+    get) slot_type_display "$slots" "$types"; exit $? ;;
     status)
-        printf '数据卡 = slot%s（%s）\n' "$slots" "$(slot_type "$slots" "$types")"
+        printf '数据卡 = slot%s（%s）\n' "$slots" "$(slot_type_display "$slots" "$types")"
         printf '%s\n' "$map" | while read -r row_sub row_slot name; do
             mask=$(read_mask "$row_slot") || { echo "slot$row_slot: unknown"; continue; }
             allowed=NR关闭; [ "$((mask & NR_BIT))" = 0 ] || allowed=NR允许
-            printf '  slot%s: %s %s %s\n' "$row_slot" "$(slot_type "$row_slot" "$types")" "$allowed" "$name"
+            printf '  slot%s: %s %s %s\n' "$row_slot" "$(slot_type_display "$row_slot" "$types")" "$allowed" "$name"
         done
         exit $? ;;
 esac

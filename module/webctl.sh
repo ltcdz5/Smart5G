@@ -39,7 +39,7 @@ status_json() {
 $row
 EOF
         if uint "$slot"; then
-            network=$(slot_type "$slot" "$all")
+            network=$(slot_type_display "$slot" "$all")
             case "$network" in LTE|LTE_CA)
                 if sample=$(telephony_snapshot "$slot"); then
                     set -- $sample

@@ -67,7 +67,25 @@ load_config() {
 CONFIG_KEYS='netmode interval temp_high temp_low temp_critical temp_low_chg sig_thres sig_good lowbat lowbat_enable n78_aggr skip_charging cooldown probe_interval probe_window refresh_airplane'
 
 config_value() {
-    eval "printf '%s' \"\$cfg_$1\""
+    case "$1" in
+        netmode)         printf '%s' "$cfg_netmode" ;;
+        interval)        printf '%s' "$cfg_interval" ;;
+        temp_high)       printf '%s' "$cfg_temp_high" ;;
+        temp_low)        printf '%s' "$cfg_temp_low" ;;
+        temp_critical)   printf '%s' "$cfg_temp_critical" ;;
+        temp_low_chg)    printf '%s' "$cfg_temp_low_chg" ;;
+        sig_thres)       printf '%s' "$cfg_sig_thres" ;;
+        sig_good)        printf '%s' "$cfg_sig_good" ;;
+        lowbat)          printf '%s' "$cfg_lowbat" ;;
+        lowbat_enable)   printf '%s' "$cfg_lowbat_enable" ;;
+        n78_aggr)        printf '%s' "$cfg_n78_aggr" ;;
+        skip_charging)   printf '%s' "$cfg_skip_charging" ;;
+        cooldown)        printf '%s' "$cfg_cooldown" ;;
+        probe_interval)  printf '%s' "$cfg_probe_interval" ;;
+        probe_window)    printf '%s' "$cfg_probe_window" ;;
+        refresh_airplane) printf '%s' "$cfg_refresh_airplane" ;;
+        *)               return 1 ;;
+    esac
 }
 
 write_config() {
@@ -151,12 +169,28 @@ slot_sub() {
 }
 
 slot_type() {
-    local types="$2" slot="$1"
+    local types="$2" slot="$1" last=""
+    [ -n "$types" ] || return 1
     while [ "$slot" -gt 0 ]; do
         case "$types" in *,*) types=${types#*,} ;; *) return 1 ;; esac
         slot=$((slot - 1))
     done
-    printf '%s\n' "${types%%,*}"
+    last=${types%%,*}
+    [ -n "$last" ] || return 1
+    printf '%s\n' "$last"
+}
+
+slot_type_display() {
+    slot_type "$1" "$2" && return 0
+    local types="$2" slot="$1"
+    [ -n "$types" ] || return 1
+    while [ "$slot" -gt 0 ]; do
+        case "$types" in *,*) types=${types#*,} ;; *) break ;; esac
+        slot=$((slot - 1))
+    done
+    types=${types%%,*}
+    [ -n "$types" ] || return 1
+    printf '%s\n' "$types"
 }
 
 telephony_snapshot() {
