@@ -16,3 +16,4 @@ if ! restore_all; then
     log '卸载时未能恢复所有订阅，请检查系统网络设置'
     exit 1
 fi
+radio_unlock

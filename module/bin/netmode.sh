@@ -42,8 +42,8 @@ case "$action" in
     get) slot_type_display "$slots" "$types"; exit $? ;;
     status)
         printf '数据卡 = slot%s（%s）\n' "$slots" "$(slot_type_display "$slots" "$types")"
-        printf '%s\n' "$map" | while read -r row_sub row_slot name; do
-            mask=$(read_mask "$row_slot") || { echo "slot$row_slot: unknown"; continue; }
+        printf '%s\n' "$map" | while read -r row_sub row_slot row_mask name; do
+            mask=$(read_mask "$row_slot" "$map") || { echo "slot$row_slot: unknown"; continue; }
             allowed=NR关闭; [ "$((mask & NR_BIT))" = 0 ] || allowed=NR允许
             printf '  slot%s: %s %s %s\n' "$row_slot" "$(slot_type_display "$row_slot" "$types")" "$allowed" "$name"
         done
@@ -87,7 +87,7 @@ manual_refresh() {
 for slot in $slots; do
     target_sub=$(slot_sub "$map" "$slot") || fail ambiguous-slot
     if [ "$require_data" = 1 ]; then [ "$sub" = "$target_sub" ] || fail changed-subscription; fi
-    current=$(read_mask "$slot") || fail unknown-mask
+    current=$(read_mask "$slot" "$map") || fail unknown-mask
     if [ "$action" = refresh ]; then manual_refresh "$slot" "$target_sub" "$current"; exit $?; fi
     if [ "$action" = 4g ]; then wanted=$((current & ~NR_BIT)); else wanted=$((current | NR_BIT)); fi
     if [ "$wanted" != "$current" ]; then

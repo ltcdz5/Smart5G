@@ -111,7 +111,11 @@ log() {
 
 radio_lock() {
     exec 9>"$RUN/radio.lock" || return 1
-    flock -n 9
+    flock -n 0 <&9
+}
+
+radio_unlock() {
+    exec 9>&-
 }
 
 uptime_seconds() {
@@ -137,10 +141,22 @@ read_battery() {
     fi
 }
 
+dump_fields() {
+    local snapshot_file status
+    snapshot_file=$(mktemp "$RUN/$2.XXXXXX") || return 1
+    if timeout "$1" dumpsys "$2" 2>/dev/null > "$snapshot_file"; then
+        shift 2
+        awk "$@" "$snapshot_file"
+        status=$?
+    else
+        status=1
+    fi
+    rm -f "$snapshot_file"
+    return "$status"
+}
+
 subscriptions() {
-    local dump
-    dump=$(timeout 4 dumpsys isub 2>/dev/null) || return 1
-    printf '%s\n' "$dump" | awk '
+    dump_fields 4 isub '
         /SubscriptionInfoInternal/ {
             if (!match($0, /(^|[,{[:space:]])id=[0-9]+/)) next
             id=substr($0, RSTART, RLENGTH); sub(/.*id=/,"",id)
@@ -150,7 +166,14 @@ subscriptions() {
             if (match($0, /displayName=/)) {
                 name=substr($0,RSTART+RLENGTH); sub(/[[:space:]]+[[:alnum:]_]+=.*/,"",name); sub(/[,}].*$/,"",name)
             }
-            if (!seen[id,slot]++) print id, slot, name
+            mask="-"
+            if (match($0, /allowedNetworkTypesForReasons=[^[:space:]]+/)) {
+                reasons=substr($0,RSTART,RLENGTH); sub(/^[^=]*=/,"",reasons)
+                if (match(reasons, /(^|,)user=[0-9]+(,|]|}|$)/)) {
+                    mask=substr(reasons,RSTART,RLENGTH); sub(/.*=/,"",mask); sub(/[^0-9]$/,"",mask)
+                }
+            }
+            if (!seen[id,slot]++) print id, slot, mask, name
         }'
 }
 
@@ -194,9 +217,7 @@ slot_type_display() {
 }
 
 telephony_snapshot() {
-    local dump
-    dump=$(timeout 3 dumpsys telephony.registry 2>/dev/null) || return 1
-    printf '%s\n' "$dump" | awk -v want="$1" '
+    dump_fields 3 telephony.registry -v want="$1" '
         /^[[:space:]]*Phone Id=[0-9]+[[:space:]]*$/ {
             phone=$0; sub(/.*=/,"",phone); phone+=0; active=1; seen[phone]=1; next
         }
@@ -206,6 +227,8 @@ telephony_snapshot() {
         }
         active && phone==want && /^[[:space:]]*mServiceState=/ {
             if ($0 ~ /[nN][rR][sS]tate[ =:]+CONNECTED([^[:alnum:]_]|$)/) nr=1
+            if ($0 ~ /domain=PS [^{}]*registrationState=(HOME|ROAMING) [^{}]*accessNetworkTechnology=NR([ ,}]|$)/) nr=1
+            if ($0 ~ /CellIdentityNr[^}]*mBands[ =]+\[([0-9 ]+,)*[ ]*78[ ]*[,\]]/) n78=1
         }
         active && phone==want && /^[[:space:]]*mTelephonyDisplayInfo=/ {
             if ($0 ~ /overrideNetwork=NR_(NSA|ADVANCED|NSA_MMWAVE)([ ,}]|$)/) nr=1
@@ -233,9 +256,8 @@ telephony_snapshot() {
 }
 
 audio_idle() {
-    local dump mode
-    dump=$(timeout 3 dumpsys audio 2>/dev/null) || return 1
-    mode=$(printf '%s\n' "$dump" | awk '/Actual mode/ {print $NF; exit}')
+    local mode
+    mode=$(dump_fields 3 audio '/Actual mode/ {print $NF; exit}') || return 1
     case "$mode" in MODE_NORMAL|0) return 0 ;; esac
     return 1
 }

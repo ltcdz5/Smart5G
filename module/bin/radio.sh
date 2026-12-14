@@ -2,6 +2,14 @@ NR_BIT=524288
 
 read_mask() {
     local names name mask=0 bit rest
+    local exact map="${2:-}"
+    [ -n "$map" ] || map=$(subscriptions) || map=''
+    exact=$(printf '%s\n' "$map" | awk -v slot="$1" '$2==slot {mask=$3; count++} END {if(count>1) exit 1; print mask}') || return 1
+    if [ -n "$exact" ] && [ "$exact" != - ]; then
+        integer_in "$exact" 1 2097151 || return 1
+        printf '%s\n' "$exact"
+        return 0
+    fi
     names=$(timeout 4 cmd phone get-allowed-network-types-for-users -s "$1" 2>/dev/null) || return 1
     rest=$names
     while :; do
@@ -14,7 +22,7 @@ read_mask() {
             HSDPA) bit=7 ;; HSUPA) bit=8 ;; HSPA) bit=9 ;; iDEN|IDEN) bit=10 ;;
             'CDMA - EvDo rev. B'|EVDO_B) bit=11 ;;
             LTE) bit=12 ;; 'CDMA - eHRPD'|EHRPD) bit=13 ;; HSPA+) bit=14 ;;
-            GSM) bit=15 ;; TD_SCDMA) bit=16 ;; IWLAN) bit=17 ;; LTE_CA) bit=12 ;;
+            GSM) bit=15 ;; TD_SCDMA) bit=16 ;; IWLAN) bit=17 ;; LTE_CA) bit=18 ;;
             NR) bit=19 ;; NB_IOT_NTN) bit=20 ;;
             *) return 1 ;;
         esac
@@ -45,7 +53,7 @@ write_mask() {
     map=$(subscriptions) || return 1
     [ "$(slot_sub "$map" "$slot")" = "$sub" ] || return 1
     if [ "$require_data" = 1 ]; then [ "$(data_sub)" = "$sub" ] || return 1; fi
-    current=$(read_mask "$slot") && [ "$current" = "$expected" ] || return 1
+    current=$(read_mask "$slot" "$map") && [ "$current" = "$expected" ] || return 1
     [ "$current" != "$wanted" ] || return 0
     result=$(timeout 5 cmd phone set-allowed-network-types-for-users -s "$slot" "$(mask_binary "$wanted")" 2>/dev/null) || return 1
     case "$result" in *failed*|*Failed*) return 1 ;; esac
@@ -137,6 +145,7 @@ cleanup_radio() {
 
 stop_radio_operation() {
     cleanup_radio
+    radio_unlock
     exit 1
 }
 

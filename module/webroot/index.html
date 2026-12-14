@@ -153,9 +153,10 @@ input[type=number]:focus{outline:0;border-color:var(--p);background:var(--surf)}
   <div class="card" style="padding:14px 16px">
     <div class="seg" id="segmode">
       <button data-v="auto" class="on">自动</button>
-      <button data-v="4g">强制 4G</button>
-      <button data-v="5g">强制 5G</button>
+      <button data-v="4g">禁用 5G</button>
+      <button data-v="5g">允许 5G</button>
     </div>
+    <div class="hint">选择模式后点底部保存，立即尝试切换。实际驻网由系统和运营商决定。</div>
     <button id="btnRefresh" onclick="doRefresh()" style="margin-top:10px;width:100%;border:0;border-radius:12px;padding:12px;font-family:inherit;font-size:13.5px;font-weight:600;background:var(--sclow);color:var(--p);cursor:pointer">
       重新注册 5G（卡在 4G 时用）
     </button>
@@ -415,12 +416,13 @@ async function saveCfg(){
   try {
     await polling;
     const output = await command("save " + parts.join(" "));
-    if(output !== "saved") throw new Error(output || "未收到保存确认");
+    if(output !== "saved" && output !== "saved-deferred") throw new Error(output || "未收到保存确认");
     for(const [key, val] of changes){
       saved[key] = val;
       if(dirty.get(key) === val) dirty.delete(key);
     }
-    TOAST("已保存，下次检测时生效");
+    TOAST(output === "saved-deferred" ? "已保存，暂未切换，守护将在下次检测时重试" :
+      changes.has("netmode") ? "已保存并应用网络模式" : "已保存，下次检测时生效");
   } catch(error){ TOAST("保存失败：" + error.message); }
   finally { action = ""; paint(); refresh(); }
 }

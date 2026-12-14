@@ -1,5 +1,16 @@
 # 更新日志
 
+## v1.4-beta.4 测试版 (2026-12-15)
+
+**测试版，可跳过。** 这是 v1.4-beta.3 的真机修复版，已在 realme GT5 Pro（RMX3888 / Android 17）上验证。
+
+- 修复手动切换 4G/5G 无反应：改用 Android 兼容的 `flock -n 0 <&fd` 锁写法；守护、WebUI 和卸载流程共用无线电锁，并修复中断或退出时未释放锁的问题。
+- 修复 `dumpsys telephony.registry` 快照过大导致 `Argument list too long`、通话状态被误判为未知而阻止切换；改为临时文件流式解析，并补充 n78 `mBands=[78]` 与 NR 注册识别。
+- 修复读取原始网络掩码时丢失 `LTE_CA` 位（916479 被重建成 654335）；优先读取 `dumpsys isub` 的 `allowedNetworkTypesForReasons=user=` 原始值，并将 `LTE_CA` 位修正为 18。
+- WebUI 修改网络模式后立即尝试切换，切回自动会恢复模块记录的原始掩码；通话、订阅变化等原因无法切换时提示延后。模式按钮改为「禁用 5G / 允许 5G」，避免误解为强制驻留。
+- 将策略逻辑拆分为 `bin/policy.sh`，WebUI 与守护复用同一套决策和恢复流程；补充 WebUI 模式切换、双卡隔离、原始掩码、n78 和观察期刷新回归测试。
+- 已通过 unit 36/36、sim3 31/31、regress14 11/11、Shell 语法/ShellCheck 错误检查和 ZIP 完整性校验；RMX3888 真机验证 4G → 5G → 自动往返、守护互斥重启及系统跟踪未开启。
+
 ## v1.4-beta.3 测试版 (2026-12-05)
 
 **测试版，可跳过。** 这是 v1.4-beta.2 的修正版，先在 KernelSU 更新清单中提供测试安装。

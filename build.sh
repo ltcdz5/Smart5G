@@ -8,7 +8,7 @@ trap 'exit 1' HUP INT TERM
 cp -R module "$stage/module"
 (
     cd "$stage/module"
-    for required in service.sh uninstall.sh webctl.sh post-fs-data.sh bin/common.sh bin/radio.sh bin/netmode.sh; do
+    for required in service.sh uninstall.sh webctl.sh post-fs-data.sh bin/common.sh bin/radio.sh bin/policy.sh bin/netmode.sh; do
         test -f "$required" || { echo "Missing $required" >&2; exit 1; }
     done
     find . -type f \( -name '*.sh' -o -name '*.prop' -o -name '*.template' -o -name '*.md' \) -exec sh -ec '

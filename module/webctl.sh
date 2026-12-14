@@ -7,7 +7,7 @@ MODDIR=${0%/*}
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 save_config() {
-    local pair key value seen=' '
+    local pair key value seen=' ' apply_mode=
     [ "$#" -gt 0 ] || fail '没有要保存的参数'
     radio_lock || fail '无线操作正忙，请稍后重试'
     load_config
@@ -18,12 +18,23 @@ save_config() {
         case "$seen" in *" $key "*) fail "参数重复：$key" ;; esac
         seen="$seen$key "
         export "cfg_$key=$value"
+        [ "$key" = netmode ] && apply_mode=$value
     done
     for key in $CONFIG_KEYS; do
         valid_value "$key" "$(config_value "$key")" || fail "参数超出范围：$key"
     done
     config_relations || fail '降温阈值须低于对应高温阈值；启用信号判断时，好信号阈值须高于加严后的弱信号阈值'
     write_config || fail '写入配置失败'
+    if [ -n "$apply_mode" ]; then
+        . "$MODDIR/bin/policy.sh"
+        trap 'stop_radio_operation' HUP INT TERM
+        if ! { [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ] &&
+            boot_id=$(cat /proc/sys/kernel/random/boot_id) && decide mode; }; then
+            printf 'saved-deferred\n'
+            return 0
+        fi
+    fi
+    radio_unlock
     printf 'saved\n'
 }
 
@@ -33,7 +44,7 @@ status_json() {
     all=$(getprop gsm.network.type 2>/dev/null)
     if data=$(data_sub) && map=$(subscriptions); then
         row=$(printf '%s\n' "$map" | awk -v want="$data" '
-            $1==want { count++; sub(/^[^[:space:]]+[[:space:]]+/, ""); row=$0 }
+            $1==want { count++; slot=$2; sub(/^[0-9]+ [0-9]+ [^ ]+ */, ""); row=slot " " $0 }
             END { if (count==1) print row }')
         IFS=' ' read -r slot sim <<EOF
 $row
@@ -46,7 +57,7 @@ EOF
                     [ "$2" != 1 ] || network=NR_NSA
                 fi ;;
             esac
-            if mask=$(read_mask "$slot"); then nr=$(( (mask & NR_BIT) != 0 )); fi
+            if mask=$(read_mask "$slot" "$map"); then nr=$(( (mask & NR_BIT) != 0 )); fi
         fi
     fi
     read_battery
